@@ -1,0 +1,46 @@
+# Yodeck digital-signage supply chain breach (2026-12-19) - domain block list
+# Author: Yanky Wilson (https://github.com/yankywilson) | Date: 2026-12-22 | Licence: MIT
+# Full context, roles and confidence for every entry: iocs.csv
+#
+# Clusters
+#   B  attacker-controlled pwnd.click family. Strongest signal for this breach.
+#   A  public "Crypto Webminer" browser-mining service. Blocks cryptojacking in general.
+#      The two IPs are the service's proxy servers, NOT attacker C2 (moderate confidence).
+#   C  public DDoS-measurement ("dstat") and load-test services. Not attacker-owned.
+#   U  unclustered entries from Yodeck's block list; role unknown.
+#   130.12.181.214 is the attacker VPS behind ez.pwnd.click (from 2026-12-21) and ddos.pwnd.click (from 2026-12-22).
+#   w.pwnd.click is a low-confidence candidate (role unknown).
+#   Excluded items (shared Cloudflare / CDN IPs, the signed vendor installer) are NOT listed here.
+#
+# Do NOT add the vendor's own hosts (dsbackend.com, dsbackend.s3.amazonaws.com): players need them.
+# Indicators change. Re-check before long-term use.
+# --- Cluster B (attacker) --- block the apex AND all subdomains
+pwnd.click
+ddos.pwnd.click
+m.pwnd.click
+ez.pwnd.click
+w.pwnd.click
+# (w. is a low-confidence candidate; all are covered by a wildcard block on pwnd.click)
+# --- Cluster A (mining service) ---
+crypto-webminer.com
+ethereum-pocket.com
+easyhash.de
+dontbeevils.de
+donttbeevils.de
+evilsbedont.de
+trustiseverything.de
+trusteverything.de
+trustaproiam.de
+thelifewillbefine.de
+lokilokione.de
+lokilokitwo.de
+lokilokithree.de
+lokilokifour.de
+# --- Cluster C (DDoS measurement / load test) ---
+dstat.countbot.uk
+dstat.st
+l7srv.su
+# --- Cluster U (unclustered) ---
+upcheck.cloud
+babykazi.space
+# euploading.com is an e-mail domain to look for among your signage account users; block it at your discretion.

@@ -1,0 +1,246 @@
+// =====================================================================================
+// hunting_queries.kql
+// Yodeck digital-signage supply chain breach (2026-12-19) - hunting queries
+// Author : Yanky Wilson (https://github.com/yankywilson)
+// Date   : 2026-12-22
+// Licence: MIT (see LICENSE in the repository root)
+//
+// Platforms
+//   Q1-Q7  Microsoft Defender XDR Advanced Hunting (DeviceNetworkEvents). In Microsoft Sentinel
+//          with the Defender XDR connector, the same tables exist: replace Timestamp with
+//          TimeGenerated.
+//   Q8-Q10 Microsoft Sentinel only (DnsEvents from the Windows DNS server connector;
+//          CommonSecurityLog from CEF firewalls and web proxies).
+//
+// Clusters (see iocs/iocs.csv)
+//   A = public "Crypto Webminer" mining service. Hits mean browser cryptojacking with this
+//       service. NOT proof of this breach on their own: the service has been abused on
+//       thousands of websites since at least 2018.
+//   B = attacker-controlled pwnd.click family. Strongest signal for this incident.
+//   C = public DDoS-measurement / load-test services ("dstat" sites, stresser panel).
+//   U = unclustered block-list entries.
+//
+// Look-back: the window starts 2026-12-15 so it covers the push (2026-12-19 ~21:23 UTC)
+// with margin. Advanced Hunting keeps 30 days; adjust if you run this later.
+//
+// Notes
+//   - DeviceNetworkEvents.RemoteUrl usually holds only the host name for HTTPS connections.
+//     URL paths (Q5) are mostly visible only in proxy logs with TLS inspection (Q10).
+//   - The two Cluster A IPs host the mining service's WebSocket proxies, not attacker C2
+//     (moderate confidence). Port 10007 traffic is likely the miner's pool socket.
+//   - Signage players are often unmanaged (Raspberry Pi, Android, webOS). Endpoint tables only
+//     see Windows players with an EDR sensor. Use Q8-Q10 for the rest of the fleet.
+// =====================================================================================
+
+
+// -------------------------------------------------------------------------------------
+// Q1 - Any device contacting a published block-list domain (all clusters)
+// Purpose : first sweep after the breach; returns per-device, per-domain counts and first/last.
+// Expected false positives: security staff researching the indicators in a browser; threat-
+//   intel tools and sandboxes; Cluster A hits from ordinary websites that embed the miner.
+//   Review Cluster A hits by initiating process and device role before treating them as
+//   breach-related.
+// -------------------------------------------------------------------------------------
+let ClusterA = dynamic(["crypto-webminer.com","ethereum-pocket.com","easyhash.de","dontbeevils.de",
+    "donttbeevils.de","evilsbedont.de","trustiseverything.de","trusteverything.de","trustaproiam.de",
+    "thelifewillbefine.de","lokilokione.de","lokilokitwo.de","lokilokithree.de","lokilokifour.de"]);
+let ClusterB = dynamic(["pwnd.click"]);   // "has" matches the apex and every subdomain (ddos., m., ez., w.)
+let ClusterC = dynamic(["dstat.countbot.uk","dstat.st","l7srv.su"]);
+let ClusterU = dynamic(["upcheck.cloud","babykazi.space","euploading.com"]);
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where isnotempty(RemoteUrl)
+| extend Host = tolower(RemoteUrl)
+| extend Cluster = case(
+    Host has_any (ClusterB), "B attacker",
+    Host has_any (ClusterA), "A miner service",
+    Host has_any (ClusterC), "C DDoS measurement",
+    Host has_any (ClusterU), "U unclustered",
+    "")
+| where Cluster != ""
+| summarize Hits = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Ports = make_set(RemotePort, 10), Processes = make_set(InitiatingProcessFileName, 10)
+            by DeviceName, Host, Cluster
+| order by Cluster asc, FirstSeen asc
+
+
+// -------------------------------------------------------------------------------------
+// Q2 - Connections to the two block-list IPs (mining-service WebSocket proxies)
+// Purpose : catch players that connected by IP or whose DNS was not logged. Ports 10006,
+//   10007 and 10008 are the library's three pool endpoints; Yodeck named 10007 and 10008.
+// Expected false positives: other websites embedding the same public miner (cryptojacking, but
+//   not this breach); researchers. These IPs carry no other services in passive data.
+// -------------------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where RemoteIP in ("202.61.204.169", "89.58.15.35")
+| extend PoolPort = RemotePort in (10006, 10007, 10008)
+| summarize Hits = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Ports = make_set(RemotePort, 10), Urls = make_set(RemoteUrl, 10),
+            Processes = make_set(InitiatingProcessFileName, 10)
+            by DeviceName, RemoteIP, PoolPort, ActionType
+| order by FirstSeen asc
+
+
+// -------------------------------------------------------------------------------------
+// Q3 - Attacker VPS and newer pwnd.click subdomains (MODERATE confidence)
+// Purpose : 130.12.181.214 hosts ez.pwnd.click (from 2026-12-21, page titled after another
+//   signage product) and ddos.pwnd.click (from 2026-12-22, after it left Cloudflare).
+//   w.pwnd.click is a low-confidence candidate known from a sandbox report.
+// Expected false positives: researchers and URL-scanning services; shared VPS neighbours of
+//   130.12.181.214 if the address is later reassigned.
+// -------------------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where RemoteIP == "130.12.181.214"
+     or RemoteUrl has "ez.pwnd.click"
+     or RemoteUrl has "w.pwnd.click"
+| project Timestamp, DeviceName, RemoteIP, RemotePort, RemoteUrl, ActionType,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp asc
+
+
+// -------------------------------------------------------------------------------------
+// Q4 - Outbound traffic on TCP 10006-10008 to any host (WebSocket pool-port pattern)
+// Purpose : find the miner even if the operator moves its proxy to a new IP or host name.
+//   The library uses wss:// on these three ports with no fallback list.
+// Expected false positives: medium. Some business applications, games and IoT clouds use
+//   ports in this range. Filter by your device inventory (signage, kiosk, browsers) and
+//   review new destinations only.
+// -------------------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where RemotePort between (10006 .. 10008)
+| where RemoteIPType == "Public"
+| summarize Hits = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Devices = dcount(DeviceName), Urls = make_set(RemoteUrl, 10),
+            Processes = make_set(InitiatingProcessFileName, 10)
+            by RemoteIP, RemotePort
+| order by Devices desc, Hits desc
+
+
+// -------------------------------------------------------------------------------------
+// Q5 - Widget delivery path in URLs (NOVEL artifact from one affected customer's player memory)
+// Purpose : find any device that requested the malicious widget package from the vendor bucket.
+//   The path was widgets/pentestminer/20261219_v2/widget.zip on dsbackend.s3.amazonaws.com.
+// Expected false positives: none known for the path. Limitation: HTTPS hides the path from
+//   DeviceNetworkEvents in most cases, so a null result here is weak. Do NOT alert on the
+//   bucket host alone - it is the vendor's normal, documented media host.
+// -------------------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where RemoteUrl has "pentestminer" or RemoteUrl has "widgets/pentestminer"
+| project Timestamp, DeviceName, RemoteIP, RemotePort, RemoteUrl, InitiatingProcessFileName
+| order by Timestamp asc
+
+
+// -------------------------------------------------------------------------------------
+// Q6 - Yodeck Windows player egress outside the vendor's documented allow-list
+// Purpose : the durable control. Players need only the hosts in Yodeck's firewall document
+//   (updated 2026-12-09: hub/repo/assets/packages/remote/widgets.dsbackend.com,
+//   dsbackend.s3.amazonaws.com, and fonts.googleapis.com / fonts.gstatic.com for
+//   Interactive Playlists).
+//   Anything else from the player process deserves a look, including future payloads that use
+//   none of the indicators in this repository.
+// Expected false positives: content you scheduled yourself (web pages, dashboards, video
+//   streams, HTML apps calling your own APIs); CDN and certificate-revocation hosts; time
+//   sync. List your own content hosts in OwnContent.
+// Note: "Yodeck Player.exe" is the executable name in the public Windows installer. Confirm
+//   the name on your own players before relying on it.
+// -------------------------------------------------------------------------------------
+let VendorHosts = dynamic(["dsbackend.com", "dsbackend.s3.amazonaws.com", "fonts.googleapis.com", "fonts.gstatic.com", "yodeck.com"]);
+let OwnContent = dynamic([]);   // add the host names of content you schedule yourself
+DeviceNetworkEvents
+| where Timestamp >= datetime(2026-12-15)
+| where InitiatingProcessFileName =~ "Yodeck Player.exe"
+| where RemoteIPType == "Public"
+| extend Host = tolower(RemoteUrl)
+| where not(Host has_any (VendorHosts))
+| where array_length(OwnContent) == 0 or not(Host has_any (OwnContent))
+| summarize Hits = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Devices = dcount(DeviceName), Ports = make_set(RemotePort, 10)
+            by Host, RemoteIP
+| order by FirstSeen asc
+
+
+// -------------------------------------------------------------------------------------
+// Q7 - Flood volume: requests per device per hour to the attacker's flood host or dstat hosts
+// Purpose : size the DDoS phase (reported start about 02:00 UTC on 2026-12-20) and find
+//   players that took part. A request-count dstat endpoint has no business use.
+// Expected false positives: low. Researchers may produce a handful of hits, not hundreds.
+// -------------------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp between (datetime(2026-12-19) .. datetime(2026-12-23))
+| where RemoteUrl has_any ("pwnd.click", "dstat.countbot.uk", "dstat.st", "l7srv.su", "upcheck.cloud", "babykazi.space")
+| summarize Requests = count() by DeviceName, RemoteUrl, Hour = bin(Timestamp, 1h)
+| where Requests > 20
+| order by Hour asc, Requests desc
+
+
+// -------------------------------------------------------------------------------------
+// Q8 - Sentinel: DNS server logs (DnsEvents) for block-list domains
+// Purpose : covers players that have no EDR (Pi, Android, webOS) when they use your DNS servers.
+// Expected false positives: same as Q1. Players with hard-coded external resolvers or DNS over
+//   HTTPS will not appear.
+// -------------------------------------------------------------------------------------
+let BlockDomains = dynamic(["pwnd.click","crypto-webminer.com","ethereum-pocket.com","easyhash.de",
+    "dontbeevils.de","donttbeevils.de","evilsbedont.de","trustiseverything.de","trusteverything.de",
+    "trustaproiam.de","thelifewillbefine.de","lokilokione.de","lokilokitwo.de","lokilokithree.de",
+    "lokilokifour.de","dstat.countbot.uk","dstat.st","l7srv.su","upcheck.cloud","babykazi.space",
+    "euploading.com"]);
+DnsEvents
+| where TimeGenerated >= datetime(2026-12-15)
+| where Name has_any (BlockDomains)
+| summarize Queries = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+            Answers = make_set(IPAddresses, 10)
+            by ClientIP, Name, Computer
+| order by FirstSeen asc
+
+
+// -------------------------------------------------------------------------------------
+// Q9 - Sentinel: firewall / proxy logs (CommonSecurityLog) for block-list hosts, IPs and ports
+// Purpose : network-side view for every player type. Field population varies by vendor:
+//   DestinationHostName and RequestURL are filled by proxies and next-generation firewalls,
+//   often not by plain packet filters.
+// Expected false positives: same as Q1-Q2; port-only matches (10006-10008) to other hosts are
+//   noisy and are flagged separately in PortOnly.
+// -------------------------------------------------------------------------------------
+let BlockDomains = dynamic(["pwnd.click","crypto-webminer.com","ethereum-pocket.com","easyhash.de",
+    "dontbeevils.de","donttbeevils.de","evilsbedont.de","trustiseverything.de","trusteverything.de",
+    "trustaproiam.de","thelifewillbefine.de","lokilokione.de","lokilokitwo.de","lokilokithree.de",
+    "lokilokifour.de","dstat.countbot.uk","dstat.st","l7srv.su","upcheck.cloud","babykazi.space"]);
+let BlockIPs = dynamic(["202.61.204.169","89.58.15.35","130.12.181.214"]);
+CommonSecurityLog
+| where TimeGenerated >= datetime(2026-12-15)
+| where DestinationIP in (BlockIPs)
+     or DestinationHostName has_any (BlockDomains)
+     or RequestURL has_any (BlockDomains)
+     or DestinationPort between (10006 .. 10008)
+| extend PortOnly = not(DestinationIP in (BlockIPs) or DestinationHostName has_any (BlockDomains) or RequestURL has_any (BlockDomains))
+| summarize Events = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+            Actions = make_set(DeviceAction, 5), Ports = make_set(DestinationPort, 10)
+            by SourceIP, DestinationIP, DestinationHostName, PortOnly, DeviceVendor, DeviceProduct
+| order by PortOnly asc, FirstSeen asc
+
+
+// -------------------------------------------------------------------------------------
+// Q10 - Sentinel: widget delivery path in proxy URL logs (needs TLS inspection)
+// Purpose : find players that downloaded the malicious widget package. The second customer in
+//   the public record saw a download from the vendor bucket 19 seconds before the first pool
+//   connection; this query also returns each source's next pool-port connection for timing.
+// Expected false positives: none known for the path.
+// -------------------------------------------------------------------------------------
+let Downloads = CommonSecurityLog
+    | where TimeGenerated >= datetime(2026-12-15)
+    | where RequestURL has "widgets/pentestminer"
+    | project DownloadTime = TimeGenerated, SourceIP, RequestURL;
+let PoolConns = CommonSecurityLog
+    | where TimeGenerated >= datetime(2026-12-15)
+    | where DestinationIP in ("202.61.204.169", "89.58.15.35") or DestinationPort between (10006 .. 10008)
+    | project PoolTime = TimeGenerated, SourceIP, DestinationIP, DestinationPort;
+Downloads
+| join kind=leftouter (PoolConns) on SourceIP
+| where isnull(PoolTime) or PoolTime >= DownloadTime
+| summarize FirstPoolConn = min(PoolTime) by SourceIP, DownloadTime, RequestURL
+| extend SecondsToPool = datetime_diff("second", FirstPoolConn, DownloadTime)
+| order by DownloadTime asc

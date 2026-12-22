@@ -1,0 +1,22 @@
+# Yodeck digital-signage supply chain breach (2026-12-19) - IP block list
+# Author: Yanky Wilson (https://github.com/yankywilson) | Date: 2026-12-22 | Licence: MIT
+# Full context, roles and confidence for every entry: iocs.csv
+#
+# Clusters
+#   B  attacker-controlled pwnd.click family. Strongest signal for this breach.
+#   A  public "Crypto Webminer" browser-mining service. Blocks cryptojacking in general.
+#      The two IPs are the service's proxy servers, NOT attacker C2 (moderate confidence).
+#   C  public DDoS-measurement ("dstat") and load-test services. Not attacker-owned.
+#   U  unclustered entries from Yodeck's block list; role unknown.
+#   130.12.181.214 is the attacker VPS behind ez.pwnd.click (from 2026-12-21) and ddos.pwnd.click (from 2026-12-22).
+#   w.pwnd.click is a low-confidence candidate (role unknown).
+#   Excluded items (shared Cloudflare / CDN IPs, the signed vendor installer) are NOT listed here.
+#
+# Do NOT add the vendor's own hosts (dsbackend.com, dsbackend.s3.amazonaws.com): players need them.
+# Indicators change. Re-check before long-term use.
+# --- Cluster A (mining-service proxy servers; pool ports TCP 10006, 10007, 10008) ---
+202.61.204.169
+89.58.15.35
+# --- Cluster B (attacker VPS, moderate confidence; hosts ez.pwnd.click and ddos.pwnd.click from 2026-12-21/22) ---
+130.12.181.214
+# Not listed on purpose: Cloudflare edge IPs in front of pwnd.click (104.21.38.191, 172.67.137.236) and other shared front-end IPs.
